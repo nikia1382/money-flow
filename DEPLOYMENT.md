@@ -1,41 +1,57 @@
-# MoneyFlow free cloud deployment
+# MoneyFlow deployment
 
 This setup uses:
 
-- **Cloudflare Pages** for the Angular frontend
-- **Koyeb Free Instance** for the Spring Boot API
-- **Neon Free** for PostgreSQL
+- **Cloudflare Workers (static assets)** for the Angular frontend: Worker `money-flow`, deployed by Workers Builds on every push to `main`
+- **Render** for the Spring Boot API: `https://money-flow-api-1.onrender.com`
+- **PostgreSQL** for the API's database (connection settings live only in the API host's environment variables)
 
-The browser calls `/api` on the same Cloudflare domain. A Pages Function securely forwards those requests to Koyeb, so the API URL is not hardcoded into the Angular bundle.
+The browser only talks to the Cloudflare domain. `worker/index.js` forwards every `/api/*` request to the API, so:
 
-## 1. Merge and update the repositories
+- the Angular bundle calls `/api` (see `src/environments/environment.production.ts`)
+- the API needs **no CORS entry** for the Cloudflare domain, because the browser never makes a cross-origin call
+- the API address can be changed without rebuilding Angular
 
-Make sure the deployment pull requests for both repositories are merged into `main`.
+## 1. Frontend: Cloudflare Workers
 
-On your computer, update both projects:
+`wrangler.jsonc` holds the whole configuration:
 
-```powershell
-git switch main
-git pull origin main
-```
+| Setting | Value |
+| --- | --- |
+| Worker entry | `worker/index.js` |
+| Static assets | `dist/money-flow/browser` (Angular build output) |
+| Unknown routes | `single-page-application`: Angular routes survive a refresh |
+| Worker runs first for | `/api/*` only; everything else is served straight from the assets |
+| `BACKEND_URL` | `https://money-flow-api-1.onrender.com` (no `/api`, no trailing slash) |
 
-## 2. Create the Neon database
+In the Cloudflare dashboard, open **Workers & Pages → money-flow → Settings → Build** and check:
 
-1. Sign in at <https://console.neon.tech>.
-2. Create a project named `moneyflow`.
-3. Choose a region near the Koyeb region you plan to use. Frankfurt is a good default.
-4. Open **Connect** and keep the connection details private.
-5. Record:
-   - host
-   - database name
-   - role/user
-   - password
+| Setting | Value |
+| --- | --- |
+| Git repository | `nikia1382/money-flow`, branch `main` |
+| Build command | `npm run build` |
+| Deploy command | `npx wrangler deploy` |
 
-Do not commit the connection string or password to GitHub.
+If you move the API, change `BACKEND_URL` in `wrangler.jsonc` (or override it under **Settings → Variables and Secrets**) and redeploy.
 
-## 3. Generate a JWT secret
+Security headers come from `public/_headers`.
 
-Run this in PowerShell:
+## 2. API: Render
+
+The API is a Spring Boot service on Render's free plan. It needs these environment variables:
+
+| Name | Value |
+| --- | --- |
+| `DB_URL` | `jdbc:postgresql://HOST/DATABASE?sslmode=require` |
+| `DB_USERNAME` | database user |
+| `DB_PASSWORD` | database password |
+| `JWT_SECRET` | random Base64 value (32 bytes) |
+| `JWT_ISSUER` | `moneyflow-api` |
+| `JPA_DDL_AUTO` | `update` |
+| `JPA_SHOW_SQL` | `false` |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:4200` (local development only; production goes through the Worker) |
+
+Generate a JWT secret in PowerShell:
 
 ```powershell
 $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -44,95 +60,26 @@ $rng.GetBytes($bytes)
 [Convert]::ToBase64String($bytes)
 ```
 
-Save the result temporarily. It will be stored as a secret in Koyeb.
+Health check: `https://money-flow-api-1.onrender.com/api/health` should return `{"status":"ok"}`.
 
-## 4. Deploy the API to Koyeb
+Never commit database credentials or JWT secrets.
 
-1. Sign in at <https://app.koyeb.com>.
-2. Select **Create Web Service**.
-3. Choose **GitHub** and repository `nikia1382/money-flow-api`.
-4. Select branch `main`.
-5. Select **Dockerfile** as the builder.
-6. Choose the **Free Instance** and Frankfurt if available.
-7. Set the exposed HTTP port to `8080`.
-8. Configure the health check path as `/api/health`.
-9. Add these environment variables:
+## 3. Verify the live application
 
-| Name | Value |
-| --- | --- |
-| `DB_URL` | `jdbc:postgresql://NEON_HOST/NEON_DATABASE?sslmode=require` |
-| `DB_USERNAME` | Neon role/user |
-| `DB_PASSWORD` | Neon password |
-| `JWT_SECRET` | Generated Base64 value |
-| `JWT_ISSUER` | `moneyflow-api` |
-| `JPA_DDL_AUTO` | `update` |
-| `JPA_SHOW_SQL` | `false` |
-| `CORS_ALLOWED_ORIGINS` | `http://localhost:4200` |
+1. Open `https://money-flow.<your-subdomain>.workers.dev/api/health`. You should get `{"status":"ok"}`, which proves the Worker reaches the API.
+2. Open the site, register a test user and sign in.
+3. Create an account, an income and an expense transaction, a budget and a goal.
+4. Refresh on a nested route such as `/transactions`.
+5. Sign out and sign in again.
+6. Check the browser console and the Render logs for errors.
 
-10. Deploy and wait for the service to become healthy.
-11. Open `https://YOUR-SERVICE.koyeb.app/api/health`.
+## 4. Free-tier behaviour
 
-Expected response:
+- Cloudflare Workers do not sleep.
+- Render's free plan sleeps after about 15 minutes without traffic. The first request after that can take about a minute while the API wakes up.
+- Don't keep financial data that matters only in a free demo environment.
 
-```json
-{"status":"ok"}
-```
+## 5. Automatic updates
 
-Copy the Koyeb service origin, without `/api/health`.
-
-## 5. Deploy the frontend to Cloudflare Pages
-
-1. Sign in to Cloudflare.
-2. Open **Workers & Pages** and create a **Pages** project.
-3. Connect GitHub and select `nikia1382/money-flow`.
-4. Use these build settings:
-
-| Setting | Value |
-| --- | --- |
-| Production branch | `main` |
-| Framework preset | Angular |
-| Build command | `npm run build` |
-| Build output directory | `dist/money-flow/browser` |
-| Node version | `20` or newer |
-
-5. Add the encrypted environment variable:
-
-| Name | Value |
-| --- | --- |
-| `BACKEND_URL` | `https://YOUR-SERVICE.koyeb.app` |
-
-6. Deploy the Pages project.
-7. Open the generated `.pages.dev` URL.
-
-The `_redirects` file keeps Angular routes working after refresh. The Pages Function forwards all `/api/*` calls to Koyeb.
-
-## 6. Verify the live application
-
-Test in this order:
-
-1. Open the registration page.
-2. Create a new test user.
-3. Sign in.
-4. Create an account.
-5. Add an income and an expense transaction.
-6. Create a budget and a financial goal.
-7. Refresh the browser on a nested route such as `/transactions`.
-8. Sign out and sign in again.
-9. Open Neon and confirm that tables and rows exist.
-10. Check the browser console and Koyeb runtime logs for errors.
-
-## 7. Free-tier behavior
-
-- Cloudflare Pages does not sleep.
-- Koyeb Free scales to zero after one hour without traffic. The first request after sleeping can be slower.
-- Neon compute suspends when idle and resumes on demand.
-- Never store financial data that matters only in a free demo environment.
-- Never commit database credentials, JWT secrets, or generated Playwright auth state.
-
-## 8. Automatic updates
-
-After GitHub integration is enabled:
-
-- pushes to frontend `main` automatically redeploy Cloudflare Pages
-- pushes to backend `main` automatically redeploy Koyeb
-- pull requests continue to run the existing GitHub Actions checks before merge
+- Pushes to `main` here run GitHub Actions (`Frontend CI`) and redeploy the Worker through Workers Builds.
+- The API redeploys from its own repository on Render.
